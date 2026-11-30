@@ -8,6 +8,7 @@ import httpx
 import pytest
 from fake_singbox import FakeSingBox
 from prompt_toolkit.application import Application, create_app_session
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import PipeInput, create_pipe_input
 from prompt_toolkit.layout import BufferControl
 from prompt_toolkit.output import DummyOutput
@@ -56,13 +57,21 @@ def connection() -> ConnectionInfo:
 ManagerT = TypeVar("ManagerT", bound=ConnectionsManager | PolicyGroupManager)
 
 
+class ShortTerminal(DummyOutput):
+    def get_size(self) -> Size:
+        return Size(rows=12, columns=80)
+
+
 @asynccontextmanager
 async def running_manager(
-    manager_type: type[ManagerT], client: SingBoxAPIClient | MagicMock
+    manager_type: type[ManagerT],
+    client: SingBoxAPIClient | MagicMock,
+    *,
+    output: DummyOutput | None = None,
 ) -> AsyncIterator[tuple[ManagerT, PipeInput, asyncio.Task[str]]]:
     with (
         create_pipe_input() as pipe,
-        create_app_session(input=pipe, output=DummyOutput()),
+        create_app_session(input=pipe, output=output or DummyOutput()),
     ):
         manager = manager_type(client)
         ready = asyncio.Event()
@@ -317,11 +326,21 @@ def test_close_status_uses_original_connection_after_refresh(
             )
             await manager.refresh_connections()
             finish_delete.set()
-            await wait_until(
-                lambda: "closed successfully" in rendered_screen(manager.app)
-            )
+
+            def close_result() -> str:
+                return next(
+                    (
+                        line
+                        for line in rendered_screen(manager.app).splitlines()
+                        if "closed successfully" in line or "Error closing" in line
+                    ),
+                    "",
+                )
+
+            await wait_until(lambda: bool(close_result()))
             client.close_connection.assert_awaited_once_with("original-id")
-            assert "original.example" in rendered_screen(manager.app)
+            assert "original.example" in close_result()
+            assert "closed successfully" in close_result()
 
     asyncio.run(scenario())
 
@@ -367,6 +386,56 @@ def test_close_key_targets_highlighted_row_until_repaint(
             assert "last.example" in frame_at_delete
             assert "original.example" not in frame_at_delete
             client.close_connection.assert_awaited_once_with(last_row.id)
+
+    asyncio.run(scenario())
+
+
+def test_close_key_tracks_visible_row_in_short_terminal_with_markup_chain(
+    client: MagicMock, connection: ConnectionInfo
+) -> None:
+    async def scenario() -> None:
+        def row(index: int, host: str, chains: list[str]) -> ConnectionInfo:
+            return connection.model_copy(
+                update={
+                    "id": f"id-{index}",
+                    "metadata": connection.metadata.model_copy(update={"host": host}),
+                    "chains": chains,
+                }
+            )
+
+        rows = [
+            row(0, "z-first.test", ["[on blue]my route[/]"]),
+            *(row(index, f"middle-{index}.test", ["DIRECT"]) for index in range(1, 10)),
+            row(10, "a-last.test", ["DIRECT"]),
+        ]
+        client.get_connections.return_value = ConnectionData(connections=rows)
+        async with running_manager(
+            ConnectionsManager, client, output=ShortTerminal()
+        ) as (manager, pipe, _):
+            assert "z-first.test" in rendered_screen(manager.app, highlighted=True)
+            assert "[on blue]my route[/]" in rendered_screen(manager.app)
+            final_selection_drawn = asyncio.Event()
+
+            def observe_frame(_app: Application[None]) -> None:
+                if manager.selected_index == len(rows) - 1:
+                    final_selection_drawn.set()
+
+            manager.app.after_render += observe_frame
+            pipe.send_text("\x1b[B" * (len(rows) - 1))
+            await asyncio.wait_for(final_selection_drawn.wait(), timeout=2)
+            highlighted_at_delete = ""
+
+            async def delete(_connection_id: str) -> None:
+                nonlocal highlighted_at_delete
+                highlighted_at_delete = rendered_screen(manager.app, highlighted=True)
+
+            client.close_connection.side_effect = delete
+            pipe.send_text("\x04")
+            await wait_until(
+                lambda: client.close_connection.await_count == 1, timeout=2
+            )
+            assert "a-last.test" in highlighted_at_delete
+            client.close_connection.assert_awaited_once_with("id-10")
 
     asyncio.run(scenario())
 

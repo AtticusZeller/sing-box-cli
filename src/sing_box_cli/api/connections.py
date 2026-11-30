@@ -1,8 +1,10 @@
 import asyncio
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.data_structures import Point
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
@@ -14,8 +16,9 @@ from prompt_toolkit.layout import (
 )
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import Frame, TextArea
-from rich.console import Group
+from rich.console import Console, ConsoleOptions, Group
 from rich.panel import Panel
+from rich.segment import ControlType, Segment
 from rich.table import Table
 from rich.text import Text
 
@@ -29,11 +32,67 @@ from .monitor import (
 )
 from .widget import create_header_panel, render_rich_to_prompt_toolkit
 
-_HIGHLIGHT_COLOR = "blue"
+_CONTROL_ESCAPES = {code: f"\\x{code:02x}" for code in (*range(32), *range(127, 160))}
 
 
 def _display_host(connection: ConnectionInfo) -> str:
-    return connection.metadata.host or connection.metadata.destinationIP
+    metadata = connection.metadata
+    return (metadata.host or metadata.destinationIP).translate(_CONTROL_ESCAPES)
+
+
+def _display_chain(connection: ConnectionInfo) -> str:
+    return format_chain(connection.chains).translate(_CONTROL_ESCAPES)
+
+
+@dataclass(frozen=True)
+class _CloseTarget:
+    connection_id: str
+    label: str
+
+
+class _SelectedHost(Text):
+    def __init__(self, connection: ConnectionInfo, host: str) -> None:
+        super().__init__(host)
+        self.target = _CloseTarget(connection.id, host or connection.id)
+        self.anchor = Segment("", control=[(ControlType.CURSOR_MOVE_TO_COLUMN, 0)])
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Iterator[Segment]:
+        yield self.anchor
+        yield from super().__rich_console__(console, options)
+
+
+@dataclass(frozen=True)
+class _RenderedSelection:
+    position: Point
+    target: _CloseTarget
+
+
+@dataclass
+class _ConnectionsPanel:
+    panel: Panel
+    selected_host: _SelectedHost | None = None
+    selection: _RenderedSelection | None = None
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Iterator[Segment]:
+        segments = console.render(self.panel, options)
+        self.selection = None
+        host = self.selected_host
+        if host is None:
+            yield from segments
+            return
+        line_number = 0
+        for segment in segments:
+            if segment.control is host.anchor.control:
+                self.selection = _RenderedSelection(
+                    Point(x=0, y=line_number), host.target
+                )
+            else:
+                yield segment
+                line_number += segment.text.count("\n")
 
 
 def create_connections_table(
@@ -41,10 +100,12 @@ def create_connections_table(
     total: int,
     highlight_index: int = -1,
     max_display: int = 20,
-) -> Panel:
+) -> _ConnectionsPanel:
     connections = connections_data.connections
     if not connections:
-        return Panel("No active connections", title="Active Connections")
+        return _ConnectionsPanel(
+            Panel("No active connections", title="Active Connections")
+        )
 
     table = Table(title=f"Active Connections ({total})", expand=True, pad_edge=False)
     table.add_column("Host", style="cyan", no_wrap=True, max_width=20)
@@ -55,35 +116,25 @@ def create_connections_table(
     table.add_column("↓", justify="right", style="magenta")
     table.add_column("Duration", justify="right", style="green")
 
+    selected_host = None
     for idx, conn in enumerate(connections[:max_display]):
-        metadata = conn.metadata
         host = _display_host(conn)
+        highlighted = idx == highlight_index
+        host_cell: Text = Text(host)
+        if highlighted:
+            selected_host = _SelectedHost(conn, host)
+            host_cell = selected_host
 
-        network = metadata.network.upper()
-        upload = format_bytes(conn.upload)
-        download = format_bytes(conn.download)
-
-        rule_display = format_rule(conn.rule)
-
-        duration_str = format_duration(conn.start)
-
-        chain_str = format_chain(conn.chains)
-
-        if idx == highlight_index:
-            style = f"on {_HIGHLIGHT_COLOR}"
-            table.add_row(
-                Text(host, style=style),
-                Text(rule_display, style=style),
-                Text(chain_str, style=style),
-                Text(network, style=style),
-                Text(upload, style=style),
-                Text(download, style=style),
-                Text(duration_str, style=style),
-            )
-        else:
-            table.add_row(
-                host, rule_display, chain_str, network, upload, download, duration_str
-            )
+        table.add_row(
+            host_cell,
+            Text(format_rule(conn.rule).translate(_CONTROL_ESCAPES)),
+            Text(_display_chain(conn)),
+            Text(conn.metadata.network.upper().translate(_CONTROL_ESCAPES)),
+            Text(format_bytes(conn.upload)),
+            Text(format_bytes(conn.download)),
+            Text(format_duration(conn.start)),
+            style="on blue" if highlighted else None,
+        )
 
     total_upload = format_bytes(connections_data.uploadTotal)
     total_download = format_bytes(connections_data.downloadTotal)
@@ -92,8 +143,11 @@ def create_connections_table(
     if len(connections) > max_display:
         summary += f" | Showing {max_display} of {len(connections)} connections"
 
-    return Panel(
-        Group(table, Text(summary, justify="center")), title="Connection Details"
+    return _ConnectionsPanel(
+        Panel(
+            Group(table, Text(summary, justify="center")), title="Connection Details"
+        ),
+        selected_host,
     )
 
 
@@ -112,8 +166,8 @@ class ConnectionsManager:
         self.selected_index = 0
         self.filter_text = ""
         self._action_status = ""
-        self._selection_in_frame: ConnectionInfo | None = None
-        self._displayed_selection: ConnectionInfo | None = None
+        self._selection_in_frame: _RenderedSelection | None = None
+        self._displayed_selection: _CloseTarget | None = None
 
         self.kb = KeyBindings()
         self.setup_keybindings()
@@ -214,12 +268,12 @@ class ConnectionsManager:
                 self.filtered_connections.append(conn)
                 continue
 
-            chains = format_chain(conn.chains).lower()
+            chains = _display_chain(conn).lower()
             if self.filter_text in chains:
                 self.filtered_connections.append(conn)
                 continue
 
-            network = conn.metadata.network.lower()
+            network = conn.metadata.network.translate(_CONTROL_ESCAPES).lower()
             if self.filter_text in network:
                 self.filtered_connections.append(conn)
                 continue
@@ -237,7 +291,10 @@ class ConnectionsManager:
         )
 
         self.connections_window = Window(
-            content=FormattedTextControl(self.get_connections_display),
+            content=FormattedTextControl(
+                self.get_connections_display,
+                get_cursor_position=self._selection_position,
+            ),
             always_hide_cursor=False,
             wrap_lines=False,
             allow_scroll_beyond_bottom=True,
@@ -308,15 +365,21 @@ class ConnectionsManager:
         status = " | ".join(part for part in (self._action_status, view_status) if part)
         return FormattedText([("class:status-bar", f" Status: {status}")])
 
+    def _selection_position(self) -> Point | None:
+        selection = self._selection_in_frame
+        return selection.position if selection is not None else None
+
     def _record_displayed_selection(self, app: Application[None]) -> None:
         render_info = self.connections_window.render_info
+        selection = self._selection_in_frame
         self._displayed_selection = None
         if (
-            render_info is not None
+            selection is not None
+            and render_info is not None
             and self.connections_window in app.layout.visible_windows
-            and render_info.ui_content.cursor_position.y in render_info.displayed_lines
+            and selection.position.y in render_info.displayed_lines
         ):
-            self._displayed_selection = self._selection_in_frame
+            self._displayed_selection = selection.target
 
     def get_connections_display(self) -> FormattedText:
         self._selection_in_frame = None
@@ -347,32 +410,17 @@ class ConnectionsManager:
         )
 
         fragments = render_rich_to_prompt_toolkit(panel)
-        if not page_connections.connections:
-            return fragments
-
-        line_start = 0
-        for index, (style, text, *_) in enumerate(fragments):
-            if f"bg:ansi{_HIGHLIGHT_COLOR}" in style.split():
-                self._selection_in_frame = page_connections.connections[
-                    self.selected_index
-                ]
-                fragments.insert(line_start, ("[SetCursorPosition]", ""))
-                break
-            if text == "\n":
-                line_start = index + 1
+        self._selection_in_frame = panel.selection
         return fragments
 
-    async def close_connection(self, connection: ConnectionInfo) -> None:
-        conn_id = connection.id
-        host = _display_host(connection)
-        target = host or conn_id
+    async def close_connection(self, target: _CloseTarget) -> None:
         try:
-            await self.api_client.close_connection(conn_id)
+            await self.api_client.close_connection(target.connection_id)
         except Exception as e:
-            self._action_status = f"Error closing {target}: {e}"
+            self._action_status = f"Error closing {target.label}: {e}"
             return
 
-        await self._refresh_after_close(f"{target} closed successfully")
+        await self._refresh_after_close(f"{target.label} closed successfully")
 
     async def close_all_connections(self) -> None:
         try:

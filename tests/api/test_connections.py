@@ -74,6 +74,25 @@ def test_empty_connections_table_reports_no_active_connections() -> None:
     assert "No active connections" in output.get()
 
 
+@pytest.mark.parametrize(
+    ("chain", "literal"),
+    [("[on blue]route[/]", "[on blue]route[/]"), ("\x1b[44mroute", r"\x1b[44mroute")],
+)
+def test_connection_table_renders_unselected_chain_as_literal_text(
+    manager: ConnectionsManager,
+    client: MagicMock,
+    ip_connection: ConnectionInfo,
+    chain: str,
+    literal: str,
+) -> None:
+    unselected = ip_connection.model_copy(update={"id": "other", "chains": [chain]})
+    client.get_connections.return_value = ConnectionData(
+        connections=[ip_connection, unselected]
+    )
+    asyncio.run(manager.refresh_connections())
+    assert literal in fragment_list_to_text(manager.get_connections_display())
+
+
 def test_connections_view_distinguishes_no_active_connections_from_no_search_matches(
     manager: ConnectionsManager, client: MagicMock, ip_connection: ConnectionInfo
 ) -> None:
