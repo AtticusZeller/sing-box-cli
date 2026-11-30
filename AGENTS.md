@@ -46,6 +46,13 @@ lift it without checking why. `sing-box-bin>=1.13` has no upper version bound.
 - `tests/api/test_monitor.py` gets reformatted by `scripts/format.sh`; that change is
   not part of any commit, revert it.
 
+| TUI rule | Enforcement |
+| --- | --- |
+| Capture the chosen connection before starting an asynchronous close action. | `ConnectionsManager.close_connection` takes a frozen `ConnectionInfo`; `tests/api/test_exit.py` refreshes the selection while the request is pending. |
+| Search the same host or destination address the table displays. | `_display_host` supplies both paths; `tests/api/test_connections.py` searches for the rendered address. |
+| Distinguish no active connections from a search that matches none. | The table renders an empty snapshot; `tests/api/test_connections.py` covers both cases. |
+| Keep absent proxy delay distinct from a measured timeout. | The latency renderer uses an optional delay; `tests/api/test_policy.py` covers absent, failed, and successful measurements. |
+
 ## Release
 
 1. Add a curated `## unreleased` section at the top of `CHANGELOG.md`.
