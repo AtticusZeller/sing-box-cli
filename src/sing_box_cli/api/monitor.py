@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from datetime import datetime
 from enum import Enum
+from typing import Generic, TypeVar
 
 import plotext as plt  # type: ignore
 from rich.console import Console
@@ -50,22 +51,16 @@ def format_speed(bytes_per_sec_i: int | float) -> str:
 
 
 def calculate_averages(
-    data_history: deque[TrafficData] | deque[MemoryData], key: str
+    data_history: tuple[TrafficData, ...] | tuple[MemoryData, ...], key: str
 ) -> tuple[float, float]:
-    history_len = len(data_history)
-
-    five_sec_samples = (
-        list(data_history)[-5:] if history_len >= 5 else list(data_history)
-    )
+    five_sec_samples = data_history[-5:]
     five_sec_avg = (
         statistics.mean(getattr(item, key) for item in five_sec_samples)
         if five_sec_samples
         else 0
     )
 
-    ten_sec_samples = (
-        list(data_history)[-10:] if history_len >= 10 else list(data_history)
-    )
+    ten_sec_samples = data_history[-10:]
     ten_sec_avg = (
         statistics.mean(getattr(item, key) for item in ten_sec_samples)
         if ten_sec_samples
@@ -234,19 +229,9 @@ def advanced_smooth_bezier(
 
 
 class TrafficGraph(RichPlotMixin):
-    def __init__(self, max_points: int = 60) -> None:
+    def __init__(self, samples: tuple[TrafficData, ...]) -> None:
         super().__init__()
-
-        self.max_points = max_points
-        self.upload_speeds: deque[float] = deque([0.0, 0.0], maxlen=max_points)
-        self.download_speeds: deque[float] = deque([0.0, 0.0], maxlen=max_points)
-
-        self.interp_factor = 5
-
-    def update_from_traffic_data(self, traffic_data: TrafficData) -> None:
-
-        self.upload_speeds.append(traffic_data.up)
-        self.download_speeds.append(traffic_data.down)
+        self.samples = samples
 
     def make_plot(self, width: int, height: int, tension: float = 0.8) -> str:
         plt.clear_figure()
@@ -260,10 +245,10 @@ class TrafficGraph(RichPlotMixin):
         plt.ylabel("Speed")
         plt.grid(False)
 
-        y_upload = list(self.upload_speeds)
-        y_download = list(self.download_speeds)
+        y_upload = [float(sample.up) for sample in self.samples]
+        y_download = [float(sample.down) for sample in self.samples]
 
-        if len(y_upload) >= 3 and len(y_download) >= 3:
+        if self.samples:
             x_upload, y_upload_smooth = advanced_smooth_bezier(
                 y_upload, tension=tension, points_per_segment=30
             )
@@ -320,21 +305,14 @@ class ResourceVisualizer:
         self.refresh_rate = refresh_rate
         self.console = Console()
 
-        self.traffic_data_history: deque[TrafficData] = deque(maxlen=10)
-        self.memory_data_history: deque[MemoryData] = deque(maxlen=10)
-
-        self.traffic_graph = TrafficGraph(max_points=60)
-
-    def create_traffic_table(self, traffic_data: TrafficData) -> Table:
-        self.traffic_data_history.append(traffic_data.model_copy())
-
+    def create_traffic_table(
+        self, traffic_data: TrafficData, history: tuple[TrafficData, ...]
+    ) -> Table:
         up_bytes = traffic_data.up
         down_bytes = traffic_data.down
 
-        up_5s_avg, up_10s_avg = calculate_averages(self.traffic_data_history, "up")
-        down_5s_avg, down_10s_avg = calculate_averages(
-            self.traffic_data_history, "down"
-        )
+        up_5s_avg, up_10s_avg = calculate_averages(history, "up")
+        down_5s_avg, down_10s_avg = calculate_averages(history, "down")
 
         table = Table(title="Network Traffic", expand=True)
         table.add_column("Direction", style="cyan")
@@ -356,18 +334,14 @@ class ResourceVisualizer:
         )
         return table
 
-    def create_memory_table(self, memory_data: MemoryData) -> Table:
-        self.memory_data_history.append(memory_data.model_copy())
-
+    def create_memory_table(
+        self, memory_data: MemoryData, history: tuple[MemoryData, ...]
+    ) -> Table:
         inuse = memory_data.inuse
         total = memory_data.total
 
-        inuse_5s_avg, inuse_10s_avg = calculate_averages(
-            self.memory_data_history, "inuse"
-        )
-        total_5s_avg, total_10s_avg = calculate_averages(
-            self.memory_data_history, "total"
-        )
+        inuse_5s_avg, inuse_10s_avg = calculate_averages(history, "inuse")
+        total_5s_avg, total_10s_avg = calculate_averages(history, "total")
 
         table = Table(title="Memory Usage", expand=True)
         table.add_column("Metric", style="cyan")
@@ -406,7 +380,10 @@ class ResourceVisualizer:
         self,
         traffic_data: TrafficData,
         memory_data: MemoryData,
-        api_error: str | None = None,
+        api_error: str | None,
+        *,
+        traffic_history: tuple[TrafficData, ...],
+        memory_history: tuple[MemoryData, ...],
     ) -> Layout:
         layout = Layout()
 
@@ -426,14 +403,16 @@ class ResourceVisualizer:
 
         layout["header"].update(create_header_panel("Sing-Box Resource Monitor"))
 
-        layout["stats"]["traffic_stats"].update(self.create_traffic_table(traffic_data))
-        layout["stats"]["memory_stats"].update(self.create_memory_table(memory_data))
-
-        self.traffic_graph.update_from_traffic_data(traffic_data)
+        layout["stats"]["traffic_stats"].update(
+            self.create_traffic_table(traffic_data, traffic_history)
+        )
+        layout["stats"]["memory_stats"].update(
+            self.create_memory_table(memory_data, memory_history)
+        )
 
         layout["graph"].update(
             Panel(
-                self.traffic_graph,
+                TrafficGraph(traffic_history),
                 title="Network Traffic Over Time",
                 border_style="cyan",
             )
@@ -454,6 +433,17 @@ class ResourceVisualizer:
         return layout
 
 
+Sample = TypeVar("Sample", bound=FrozenBaseModel)
+
+
+class _SampleHistory(Generic[Sample]):
+    def __init__(self, empty: Sample, max_samples: int) -> None:
+        self.empty = empty
+        self.current = empty
+        self.samples: deque[Sample] = deque(maxlen=max_samples)
+        self.error: str | None = None
+
+
 class ResourceMonitor:
     def __init__(
         self, api_client: SingBoxAPIClient, visualizer: ResourceVisualizer
@@ -461,42 +451,56 @@ class ResourceMonitor:
         self.api_client = api_client
         self.visualizer = visualizer
         self.running = False
-        self.current_traffic = TrafficData(up=0, down=0)
-        self.current_memory = MemoryData(inuse=0, total=0)
-        self.task_interval = RefreshRate.SLOW.value
+        self._traffic = _SampleHistory(TrafficData(), max_samples=60)
+        self._memory = _SampleHistory(MemoryData(), max_samples=10)
         self.reconnect_interval = RefreshRate.SLOW.value
-        self.api_error: str | None = None
+
+    @property
+    def current_traffic(self) -> TrafficData:
+        return self._traffic.current
+
+    @property
+    def current_memory(self) -> MemoryData:
+        return self._memory.current
+
+    @property
+    def api_error(self) -> str | None:
+        errors = [
+            f"{name} ({state.error})"
+            for name, state in (("traffic", self._traffic), ("memory", self._memory))
+            if state.error is not None
+        ]
+        return (
+            f"sing-box API stream lost: {', '.join(errors)}, reconnecting..."
+            if errors
+            else None
+        )
 
     async def monitor_traffic(self) -> None:
-        await self._follow_stream(
-            self.api_client.traffic_stream, "current_traffic", TrafficData()
-        )
+        await self._follow_stream(self.api_client.traffic_stream, self._traffic)
 
     async def monitor_memory(self) -> None:
-        await self._follow_stream(
-            self.api_client.memory_stream, "current_memory", MemoryData()
-        )
+        await self._follow_stream(self.api_client.memory_stream, self._memory)
 
     async def _follow_stream(
         self,
-        open_stream: Callable[[], AsyncGenerator[FrozenBaseModel, None]],
-        attr: str,
-        empty: FrozenBaseModel,
+        open_stream: Callable[[], AsyncGenerator[Sample, None]],
+        history: _SampleHistory[Sample],
     ) -> None:
         while self.running:
             try:
                 async with aclosing(open_stream()) as stream:
                     async for data in stream:
-                        setattr(self, attr, data)
-                        self.api_error = None
+                        history.current = data
+                        history.samples.append(data)
+                        history.error = None
                         if not self.running:
                             return
-                        await asyncio.sleep(self.task_interval)
                 reason = "closed by sing-box"
             except Exception as e:
                 reason = str(e) or type(e).__name__
-            setattr(self, attr, empty)
-            self.api_error = f"sing-box API stream lost ({reason}), reconnecting..."
+            history.current = history.empty
+            history.error = reason
             await asyncio.sleep(self.reconnect_interval)
 
     async def refresh_display(self) -> None:
@@ -509,11 +513,12 @@ class ResourceMonitor:
             ) as live:
                 while self.running:
                     try:
-                        traffic_data = self.current_traffic
-                        memory_data = self.current_memory
-
                         layout = self.visualizer.create_resources_layout(
-                            traffic_data, memory_data, self.api_error
+                            self.current_traffic,
+                            self.current_memory,
+                            self.api_error,
+                            traffic_history=tuple(self._traffic.samples),
+                            memory_history=tuple(self._memory.samples),
                         )
                         live.update(layout)
 
