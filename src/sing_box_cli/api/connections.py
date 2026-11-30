@@ -126,12 +126,6 @@ class ConnectionsManager:
     def get_style(self) -> Style:
         return Style.from_dict({"status-bar": "bg:#333333 #ffffff"})
 
-    @property
-    def selected_connection(self) -> ConnectionInfo:
-        return self.filtered_connections[
-            self.page * self.page_size + self.selected_index
-        ].model_copy()
-
     def setup_keybindings(self) -> None:
 
         @self.kb.add("c-c")
@@ -143,8 +137,9 @@ class ConnectionsManager:
         @self.kb.add("c-d")
         def _(event) -> None:  # type: ignore[no-untyped-def]  # noqa: ARG001
             if self.filtered_connections:
-                conn_id = self.selected_connection.id
-                event.app.create_background_task(self.close_connection(str(conn_id)))
+                index = self.page * self.page_size + self.selected_index
+                connection = self.filtered_connections[index]
+                event.app.create_background_task(self.close_connection(connection))
 
         @self.kb.add("c-x", eager=True)
         def _(event) -> None:  # type: ignore[no-untyped-def]  # noqa: ARG001
@@ -315,24 +310,33 @@ class ConnectionsManager:
 
         return render_rich_to_prompt_toolkit(panel)
 
-    async def close_connection(self, conn_id: str) -> None:
-        cnnt_info = f"Connection {conn_id=}"
+    async def close_connection(self, connection: ConnectionInfo) -> None:
+        conn_id = connection.id
+        host = connection.metadata.host
+        description = f"Connection {host=} {conn_id=}"
         try:
             await self.api_client.close_connection(conn_id)
-            host = self.selected_connection.metadata.host
-            cnnt_info = f"Connection {host=} {conn_id=}"
-            self.status_message = f"{cnnt_info} closed successfully"
-            await self.refresh_connections()
         except Exception as e:
-            self.status_message = f"Error closing {cnnt_info}: {str(e)}"
+            self.status_message = f"Error closing {description}: {e}"
+            return
+
+        await self._refresh_after_close(f"{description} closed successfully")
 
     async def close_all_connections(self) -> None:
         try:
             await self.api_client.close_all_connections()
-            self.status_message = "All connections closed successfully"
+        except Exception as e:
+            self.status_message = f"Error closing all connections: {e}"
+            return
+
+        await self._refresh_after_close("All connections closed successfully")
+
+    async def _refresh_after_close(self, message: str) -> None:
+        self.status_message = message
+        try:
             await self.refresh_connections()
         except Exception as e:
-            self.status_message = f"Error closing all connections: {str(e)}"
+            self.status_message = f"{message}; could not refresh connections: {e}"
 
     async def refresh_connections(self) -> None:
         try:
@@ -341,10 +345,17 @@ class ConnectionsManager:
             self.total_upload = data.uploadTotal
             self.total_download = data.downloadTotal
             self.filter_connections()
+            count = len(self.filtered_connections)
+            self.page = min(self.page, max(0, (count - 1) // self.page_size))
+            self.selected_index = min(
+                self.selected_index, max(0, count - 1 - self.page * self.page_size)
+            )
         except Exception as e:
             self.status_message = f"Error refreshing connections: {str(e)}"
             self.connections = []
             self.filtered_connections = []
+            self.page = 0
+            self.selected_index = 0
             self.total_upload = 0
             self.total_download = 0
             raise

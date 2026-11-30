@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from typing import TypeVar
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -33,12 +34,32 @@ def client() -> MagicMock:
     return client
 
 
+@pytest.fixture
+def connection() -> ConnectionInfo:
+    return ConnectionInfo(
+        id="original-id",
+        rule="MATCH",
+        start="2026-10-02T01:00:00Z",
+        chains=["DIRECT"],
+        metadata=ConnectionMetadata(
+            host="original.example",
+            destinationPort="443",
+            dnsMode="normal",
+            network="tcp",
+            sourceIP="127.0.0.1",
+            sourcePort="1234",
+            type="tcp",
+        ),
+    )
+
+
+ManagerT = TypeVar("ManagerT", bound=ConnectionsManager | PolicyGroupManager)
+
+
 @asynccontextmanager
 async def running_manager(
-    manager_type: type[ConnectionsManager] | type[PolicyGroupManager], client: MagicMock
-) -> AsyncIterator[
-    tuple[ConnectionsManager | PolicyGroupManager, PipeInput, asyncio.Task[str]]
-]:
+    manager_type: type[ManagerT], client: SingBoxAPIClient | MagicMock
+) -> AsyncIterator[tuple[ManagerT, PipeInput, asyncio.Task[str]]]:
     with (
         create_pipe_input() as pipe,
         create_app_session(input=pipe, output=DummyOutput()),
@@ -116,6 +137,7 @@ def test_exit_cancels_and_waits_for_pending_actions(
     key: str,
     method: str,
     client: MagicMock,
+    connection: ConnectionInfo,
 ) -> None:
     async def scenario() -> None:
         started = asyncio.Event()
@@ -133,25 +155,7 @@ def test_exit_cancels_and_waits_for_pending_actions(
                 cleaned.set()
 
         getattr(client, method).side_effect = request
-        client.get_connections.return_value = ConnectionData(
-            connections=[
-                ConnectionInfo(
-                    id="test-connection",
-                    rule="MATCH",
-                    start="2026-10-02T01:00:00Z",
-                    chains=["DIRECT"],
-                    metadata=ConnectionMetadata(
-                        host="example.com",
-                        destinationPort="443",
-                        dnsMode="normal",
-                        network="tcp",
-                        sourceIP="127.0.0.1",
-                        sourcePort="1234",
-                        type="tcp",
-                    ),
-                )
-            ]
-        )
+        client.get_connections.return_value = ConnectionData(connections=[connection])
         group = GroupInfo(
             type="Selector", name="group", udp=True, now="DIRECT", all=["DIRECT"]
         )
@@ -265,17 +269,100 @@ def test_close_selected_connection_is_safe_with_empty_list(client: MagicMock) ->
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("method", ["close_connection", "close_all_connections"])
-def test_connection_action_errors_are_reported_in_status(
-    method: str, client: MagicMock
+@pytest.mark.parametrize("replacement_host", ["replacement.example", None])
+def test_close_status_uses_original_connection_after_refresh(
+    client: MagicMock, connection: ConnectionInfo, replacement_host: str | None
 ) -> None:
     async def scenario() -> None:
-        getattr(client, method).side_effect = RuntimeError("request failed")
+        client.get_connections.return_value = ConnectionData(connections=[connection])
+        delete_started = asyncio.Event()
+        finish_delete = asyncio.Event()
+
+        async def delete(_connection_id: str) -> None:
+            delete_started.set()
+            await finish_delete.wait()
+
+        client.close_connection.side_effect = delete
+        async with running_manager(ConnectionsManager, client) as (manager, pipe, _):
+            pipe.send_text("\x04")
+            await asyncio.wait_for(delete_started.wait(), timeout=1)
+            replacements = []
+            if replacement_host is not None:
+                replacements = [
+                    connection.model_copy(
+                        update={
+                            "id": "replacement-id",
+                            "metadata": connection.metadata.model_copy(
+                                update={"host": replacement_host}
+                            ),
+                        }
+                    )
+                ]
+            client.get_connections.return_value = ConnectionData(
+                connections=replacements
+            )
+            await manager.refresh_connections()
+            finish_delete.set()
+            await wait_until(lambda: "original-id" in manager.status_message)
+            client.close_connection.assert_awaited_once_with("original-id")
+            assert "original.example" in manager.status_message
+            assert "closed successfully" in manager.status_message
+
+    asyncio.run(scenario())
+
+
+def test_close_key_targets_remaining_row_after_page_disappears(
+    client: MagicMock, connection: ConnectionInfo
+) -> None:
+    async def scenario() -> None:
+        connections = [connection] + [
+            connection.model_copy(update={"id": str(index)}) for index in range(20)
+        ]
+        client.get_connections.return_value = ConnectionData(connections=connections)
+        async with running_manager(ConnectionsManager, client) as (manager, pipe, _):
+            pipe.send_text("\x1b[C")
+            await wait_until(lambda: manager.page == 1)
+            client.get_connections.return_value = ConnectionData(
+                connections=[connection]
+            )
+            await manager.refresh_connections()
+            assert manager.page == 0
+            pipe.send_text("\x04")
+            await wait_until(lambda: client.close_connection.await_count == 1)
+            client.close_connection.assert_awaited_once_with(connection.id)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "key,method", [("\x04", "close_connection"), ("\x18", "close_all_connections")]
+)
+@pytest.mark.parametrize("fail_on_refresh", [False, True])
+def test_connection_action_reports_delete_and_refresh_outcomes_separately(
+    key: str,
+    method: str,
+    fail_on_refresh: bool,
+    client: MagicMock,
+    connection: ConnectionInfo,
+) -> None:
+    async def scenario() -> None:
+        client.get_connections.return_value = ConnectionData(connections=[connection])
         async with running_manager(ConnectionsManager, client) as (manager, pipe, task):
-            action = getattr(manager, method)
-            args = ("test-connection",) if method == "close_connection" else ()
-            await action(*args)
-            assert "request failed" in manager.status_message
+            if fail_on_refresh:
+                client.get_connections.side_effect = RuntimeError("refresh failed")
+            else:
+                getattr(client, method).side_effect = RuntimeError("delete failed")
+            pipe.send_text(key)
+            await wait_until(lambda: "failed" in manager.status_message)
+            if fail_on_refresh:
+                assert "closed successfully" in manager.status_message
+                assert (
+                    "could not refresh connections: refresh failed"
+                    in manager.status_message
+                )
+            else:
+                assert "Error closing" in manager.status_message
+                assert "delete failed" in manager.status_message
             assert not task.done()
             pipe.send_text("\x11")
             assert await asyncio.wait_for(asyncio.shield(task), timeout=1) == "exited"
