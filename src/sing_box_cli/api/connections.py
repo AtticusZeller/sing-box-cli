@@ -39,11 +39,7 @@ def create_connections_table(
     highlight_index: int = -1,
     max_display: int = 20,
 ) -> Panel:
-    if len(connections_data.connections) == 0:
-        return Panel("No connections data available", title="Active Connections")
-
     connections = connections_data.connections
-
     if not connections:
         return Panel("No active connections", title="Active Connections")
 
@@ -271,10 +267,13 @@ class ConnectionsManager:
         return PTLayout(root_container, focused_element=self.connections_window)
 
     def get_filter_state(self) -> str:
-        current_range = f"{self.page * self.page_size + 1}-{min((self.page + 1) * self.page_size, len(self.filtered_connections))}"
-        return (
-            f"Showing {current_range} of {len(self.filtered_connections)} connections "
+        count = len(self.filtered_connections)
+        current_range = (
+            f"{self.page * self.page_size + 1}-{min((self.page + 1) * self.page_size, count)}"
+            if count
+            else "0"
         )
+        return f"Showing {current_range} of {count} connections "
 
     def get_filter_input(self) -> TextArea:
         filter_input = TextArea(
@@ -291,10 +290,8 @@ class ConnectionsManager:
         return FormattedText([("class:status-bar", f" Status: {self.status_message}")])
 
     def get_connections_display(self) -> FormattedText:
-        if not self.filtered_connections:
-            if self.filter_text:
-                return FormattedText([("", "No connections match your filter.")])
-            return FormattedText([("", "No active connections.")])
+        if self.connections and not self.filtered_connections:
+            return FormattedText([("", "No connections match your filter.")])
 
         start_idx = self.page * self.page_size
         end_idx = min(start_idx + self.page_size, len(self.filtered_connections))
