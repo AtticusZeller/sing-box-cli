@@ -29,6 +29,10 @@ from .monitor import (
 from .widget import create_header_panel, render_rich_to_prompt_toolkit
 
 
+def _display_host(connection: ConnectionInfo) -> str:
+    return connection.metadata.host or connection.metadata.destinationIP
+
+
 def create_connections_table(
     connections_data: ConnectionData,
     total: int,
@@ -56,7 +60,7 @@ def create_connections_table(
 
     for idx, conn in enumerate(sorted_connections[:max_display]):
         metadata = conn.metadata
-        host = metadata.host or metadata.destinationIP
+        host = _display_host(conn)
 
         network = metadata.network.upper()
         upload = format_bytes(conn.upload)
@@ -198,7 +202,7 @@ class ConnectionsManager:
 
         self.filtered_connections = []
         for conn in self.connections:
-            host = conn.metadata.host.lower()
+            host = _display_host(conn).lower()
             if self.filter_text in host:
                 self.filtered_connections.append(conn)
                 continue
@@ -312,7 +316,7 @@ class ConnectionsManager:
 
     async def close_connection(self, connection: ConnectionInfo) -> None:
         conn_id = connection.id
-        host = connection.metadata.host
+        host = _display_host(connection)
         description = f"Connection {host=} {conn_id=}"
         try:
             await self.api_client.close_connection(conn_id)
