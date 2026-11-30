@@ -348,7 +348,7 @@ def test_existing_update_arguments_and_restart_are_compatible(
     cfg.update_config.assert_called_once_with(
         "https://sub.example.com/alice.json", "existing-token", dry_run=False
     )
-    service.restart.assert_called_once()
+    service.restart_after_config_update.assert_called_once()
 
 
 @pytest.fixture
