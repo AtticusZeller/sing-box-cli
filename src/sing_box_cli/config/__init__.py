@@ -58,12 +58,7 @@ def config_update(
         service = create_service(cfg)
         if service.requires_root:
             ensure_root()
-        if service.check_service():
-            service.sync_service()
-        else:
-            service.create_service()
-            print("⌛ Service created successfully.")
-        service.restart()
+        service.restart_after_config_update()
 
 
 @config_app.command(
