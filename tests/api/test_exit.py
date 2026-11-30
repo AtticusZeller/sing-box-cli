@@ -317,10 +317,11 @@ def test_close_status_uses_original_connection_after_refresh(
             )
             await manager.refresh_connections()
             finish_delete.set()
-            await wait_until(lambda: "original-id" in manager.status_message)
+            await wait_until(
+                lambda: "closed successfully" in rendered_screen(manager.app)
+            )
             client.close_connection.assert_awaited_once_with("original-id")
-            assert "original.example" in manager.status_message
-            assert "closed successfully" in manager.status_message
+            assert "original.example" in rendered_screen(manager.app)
 
     asyncio.run(scenario())
 
@@ -389,16 +390,16 @@ def test_connection_action_reports_delete_and_refresh_outcomes_separately(
             else:
                 getattr(client, method).side_effect = RuntimeError("delete failed")
             pipe.send_text(key)
-            await wait_until(lambda: "failed" in manager.status_message)
             if fail_on_refresh:
-                assert "closed successfully" in manager.status_message
-                assert (
-                    "could not refresh connections: refresh failed"
-                    in manager.status_message
+                await wait_until(
+                    lambda: "refresh failed" in rendered_screen(manager.app)
                 )
+                assert "closed successfully" in rendered_screen(manager.app)
             else:
-                assert "Error closing" in manager.status_message
-                assert "delete failed" in manager.status_message
+                await wait_until(
+                    lambda: "delete failed" in rendered_screen(manager.app)
+                )
+                assert "Error closing" in rendered_screen(manager.app)
             assert not task.done()
             pipe.send_text("\x11")
             assert await asyncio.wait_for(asyncio.shield(task), timeout=1) == "exited"
@@ -424,6 +425,48 @@ def test_unreachable_api_is_reported_without_traceback(
     assert fake_singbox.base_url in result.output
 
 
+def test_conns_displays_unavailable_during_search_until_refresh_succeeds(
+    client: MagicMock, connection: ConnectionInfo
+) -> None:
+    async def scenario() -> None:
+        client.get_connections.return_value = ConnectionData(connections=[connection])
+        async with running_manager(ConnectionsManager, client) as (manager, pipe, _):
+
+            def screen() -> str:
+                return rendered_screen(manager.app)
+
+            assert "original.example" in screen()
+            assert "Showing 1-1 of 1 connections" in screen()
+            client.get_connections.side_effect = httpx.ConnectError("API offline")
+            await wait_until(lambda: "API offline" in screen())
+
+            search = next(
+                control
+                for control in manager.layout.find_all_controls()
+                if isinstance(control, BufferControl)
+            )
+            manager.layout.focus(search)
+            pipe.send_text("unmatched")
+            await wait_until(lambda: "Search: unmatched" in screen())
+            failed_frame = screen()
+            assert "Connection data unavailable" in failed_frame
+            assert "API offline" in failed_frame
+            assert "No active connections" not in failed_frame
+            assert "No connections match" not in failed_frame
+            assert "Showing 0 of 0" not in failed_frame
+
+            client.get_connections.side_effect = None
+            await wait_until(lambda: "No connections match" in screen())
+            assert "API offline" not in screen()
+            pipe.send_text("\x15")
+            await wait_until(lambda: "Showing 1-1 of 1 connections" in screen())
+            client.get_connections.return_value = ConnectionData(connections=[])
+            await wait_until(lambda: "No active connections" in screen())
+            assert "Showing 0 of 0 connections" in screen()
+
+    asyncio.run(scenario())
+
+
 def test_conns_exits_cleanly_after_repeated_failed_refreshes(
     fake_singbox: FakeSingBox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -444,7 +487,7 @@ def test_conns_exits_cleanly_after_repeated_failed_refreshes(
         async with running_manager(ConnectionsManager, client) as (manager, pipe, task):
             fake_singbox.stop()
             await wait_until(lambda: failed_refreshes >= 3)
-            assert "Error refreshing" in manager.status_message
+            await wait_until(lambda: "Error refreshing" in rendered_screen(manager.app))
             pipe.send_text("\x11")
             assert await asyncio.wait_for(asyncio.shield(task), timeout=5) == "exited"
 
@@ -452,20 +495,25 @@ def test_conns_exits_cleanly_after_repeated_failed_refreshes(
 
 
 def test_conns_resumes_refreshing_after_singbox_restarts(
-    fake_singbox: FakeSingBox,
+    fake_singbox: FakeSingBox, connection: ConnectionInfo
 ) -> None:
     async def scenario() -> None:
+        fake_singbox.connections["connections"] = [connection.model_dump()]
         client = SingBoxAPIClient(fake_singbox.base_url)
         async with running_manager(ConnectionsManager, client) as (manager, pipe, task):
-            assert manager.total_upload == 10
+            assert "Total Upload: 10.00 B" in rendered_screen(manager.app)
             fake_singbox.stop()
-            await wait_until(lambda: "Error refreshing" in manager.status_message)
-            assert manager.total_upload == 0
+            await wait_until(
+                lambda: "Connection data unavailable" in rendered_screen(manager.app)
+            )
+            assert "Total Upload" not in rendered_screen(manager.app)
 
             fake_singbox.connections = {**fake_singbox.connections, "uploadTotal": 99}
             fake_singbox.start()
-            await wait_until(lambda: manager.total_upload == 99)
-            await wait_until(lambda: "Error" not in manager.status_message)
+            await wait_until(
+                lambda: "Total Upload: 99.00 B" in rendered_screen(manager.app)
+            )
+            assert "Error refreshing" not in rendered_screen(manager.app)
             assert not task.done()
             pipe.send_text("\x11")
             assert await asyncio.wait_for(asyncio.shield(task), timeout=5) == "exited"

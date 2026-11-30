@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import dataclass
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
@@ -96,18 +97,21 @@ def create_connections_table(
     )
 
 
+@dataclass(frozen=True)
+class _UnavailableConnections:
+    error: str
+
+
 class ConnectionsManager:
     def __init__(self, api_client: SingBoxAPIClient) -> None:
         self.api_client = api_client
-        self.connections: list[ConnectionInfo] = []
+        self._snapshot: ConnectionData | _UnavailableConnections | None = None
         self.filtered_connections: list[ConnectionInfo] = []
         self.page = 0
         self.page_size = 20
         self.selected_index = 0
         self.filter_text = ""
-        self.status_message = "Loading connections..."
-        self.total_upload = 0
-        self.total_download = 0
+        self._action_status = ""
         self._selection_in_frame: ConnectionInfo | None = None
         self._displayed_selection: ConnectionInfo | None = None
 
@@ -166,41 +170,45 @@ class ConnectionsManager:
             if (self.page + 1) * self.page_size < len(self.filtered_connections):
                 self.page += 1
                 self.selected_index = 0
-            self.status_message = self.get_filter_state()
+            self._action_status = ""
 
         @self.kb.add("left")
         def _(event) -> None:  # type: ignore[no-untyped-def]  # noqa: ARG001
             if self.page > 0:
                 self.page -= 1
                 self.selected_index = 0
-            self.status_message = self.get_filter_state()
+            self._action_status = ""
 
         @self.kb.add("home")
         def _(event) -> None:  # type: ignore[no-untyped-def]  # noqa: ARG001
             self.page = 0
             self.selected_index = 0
-            self.status_message = self.get_filter_state()
+            self._action_status = ""
 
         @self.kb.add("end")
         def _(event) -> None:  # type: ignore[no-untyped-def]  # noqa: ARG001
             self.page = max(0, (len(self.filtered_connections) - 1) // self.page_size)
             self.selected_index = 0
-            self.status_message = self.get_filter_state()
+            self._action_status = ""
 
     def apply_filter(self, buffer: Buffer) -> None:
         self.filter_text = buffer.text.lower()
-        self.filter_connections()
         self.page = 0
         self.selected_index = 0
-        self.status_message = self.get_filter_state()
+        self.filter_connections()
+        self._action_status = ""
 
     def filter_connections(self) -> None:
+        snapshot = self._snapshot
+        if not isinstance(snapshot, ConnectionData):
+            self.filtered_connections = []
+            return
         if not self.filter_text:
-            self.filtered_connections = self.connections
+            self.filtered_connections = snapshot.connections
             return
 
         self.filtered_connections = []
-        for conn in self.connections:
+        for conn in snapshot.connections:
             host = _display_host(conn).lower()
             if self.filter_text in host:
                 self.filtered_connections.append(conn)
@@ -290,7 +298,15 @@ class ConnectionsManager:
         return filter_input
 
     def get_status_display(self) -> FormattedText:
-        return FormattedText([("class:status-bar", f" Status: {self.status_message}")])
+        snapshot = self._snapshot
+        if snapshot is None:
+            view_status = "Loading connections..."
+        elif isinstance(snapshot, _UnavailableConnections):
+            view_status = f"Error refreshing connections: {snapshot.error}"
+        else:
+            view_status = self.get_filter_state()
+        status = " | ".join(part for part in (self._action_status, view_status) if part)
+        return FormattedText([("class:status-bar", f" Status: {status}")])
 
     def _record_displayed_selection(self, app: Application[None]) -> None:
         render_info = self.connections_window.render_info
@@ -304,7 +320,14 @@ class ConnectionsManager:
 
     def get_connections_display(self) -> FormattedText:
         self._selection_in_frame = None
-        if self.connections and not self.filtered_connections:
+        snapshot = self._snapshot
+        if snapshot is None:
+            return FormattedText([("", "Loading connections...")])
+        if isinstance(snapshot, _UnavailableConnections):
+            return FormattedText(
+                [("", f"Connection data unavailable: {snapshot.error}")]
+            )
+        if snapshot.connections and not self.filtered_connections:
             return FormattedText([("", "No connections match your filter.")])
 
         start_idx = self.page * self.page_size
@@ -312,8 +335,8 @@ class ConnectionsManager:
 
         page_connections = ConnectionData(
             connections=self.filtered_connections[start_idx:end_idx],
-            uploadTotal=self.total_upload,
-            downloadTotal=self.total_download,
+            uploadTotal=snapshot.uploadTotal,
+            downloadTotal=snapshot.downloadTotal,
         )
 
         panel = create_connections_table(
@@ -342,59 +365,56 @@ class ConnectionsManager:
     async def close_connection(self, connection: ConnectionInfo) -> None:
         conn_id = connection.id
         host = _display_host(connection)
-        description = f"Connection {host=} {conn_id=}"
+        target = host or conn_id
         try:
             await self.api_client.close_connection(conn_id)
         except Exception as e:
-            self.status_message = f"Error closing {description}: {e}"
+            self._action_status = f"Error closing {target}: {e}"
             return
 
-        await self._refresh_after_close(f"{description} closed successfully")
+        await self._refresh_after_close(f"{target} closed successfully")
 
     async def close_all_connections(self) -> None:
         try:
             await self.api_client.close_all_connections()
         except Exception as e:
-            self.status_message = f"Error closing all connections: {e}"
+            self._action_status = f"Error closing all connections: {e}"
             return
 
         await self._refresh_after_close("All connections closed successfully")
 
     async def _refresh_after_close(self, message: str) -> None:
-        self.status_message = message
+        self._action_status = message
         try:
             await self.refresh_connections()
-        except Exception as e:
-            self.status_message = f"{message}; could not refresh connections: {e}"
+        except Exception:
+            return
 
     async def refresh_connections(self) -> None:
         try:
             data = await self.api_client.get_connections()
-            self.connections = sort_connections(data.connections)
-            self.total_upload = data.uploadTotal
-            self.total_download = data.downloadTotal
-            self.filter_connections()
-            count = len(self.filtered_connections)
-            self.page = min(self.page, max(0, (count - 1) // self.page_size))
-            self.selected_index = min(
-                self.selected_index, max(0, count - 1 - self.page * self.page_size)
-            )
         except Exception as e:
-            self.status_message = f"Error refreshing connections: {str(e)}"
-            self.connections = []
-            self.filtered_connections = []
+            self._snapshot = _UnavailableConnections(str(e))
+            self.filter_connections()
             self.page = 0
             self.selected_index = 0
-            self.total_upload = 0
-            self.total_download = 0
             raise
+
+        self._snapshot = data.model_copy(
+            update={"connections": sort_connections(data.connections)}
+        )
+        self.filter_connections()
+        count = len(self.filtered_connections)
+        self.page = min(self.page, max(0, (count - 1) // self.page_size))
+        self.selected_index = min(
+            self.selected_index, max(0, count - 1 - self.page * self.page_size)
+        )
 
     async def run(self) -> None:
         self.running = True
         refresh_task = None
         try:
             await self.refresh_connections()
-            self.status_message = self.get_filter_state()
             refresh_task = asyncio.create_task(self.periodic_refresh())
             await self.app.run_async()
         finally:
@@ -407,7 +427,6 @@ class ConnectionsManager:
                     pass
 
     async def periodic_refresh(self, interval: float = 0.5) -> None:
-        failed = False
         while self.running:
             try:
                 await asyncio.sleep(interval)
@@ -415,8 +434,4 @@ class ConnectionsManager:
             except asyncio.CancelledError:
                 break
             except Exception:
-                failed = True
                 continue
-            if failed:
-                failed = False
-                self.status_message = self.get_filter_state()

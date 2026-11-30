@@ -90,4 +90,3 @@ def test_connections_view_distinguishes_no_active_connections_from_no_search_mat
     assert "No active connections" in fragment_list_to_text(
         manager.get_connections_display()
     )
-    assert "Showing 0 of 0" in manager.get_filter_state()

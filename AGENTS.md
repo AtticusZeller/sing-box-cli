@@ -50,7 +50,7 @@ lift it without checking why. `sing-box-bin>=1.13` has no upper version bound.
 | --- | --- |
 | Close the highlighted connection from the last painted frame. | The render hook publishes the selection and `close_connection` takes a frozen `ConnectionInfo`; `tests/api/test_exit.py` refreshes before repaint and while the request is pending. |
 | Search the same host or destination address the table displays. | `_display_host` supplies both paths; `tests/api/test_connections.py` searches for the rendered address. |
-| Distinguish no active connections from a search that matches none. | The table renders an empty snapshot; `tests/api/test_connections.py` covers both cases. |
+| Distinguish unavailable data, no active connections, and a search that matches none. | Refresh publishes a snapshot or an unavailable state; `tests/api/test_exit.py` checks the rendered table and count across search and recovery. |
 | Keep absent proxy delay distinct from a measured timeout. | The latency renderer uses an optional delay; `tests/api/test_policy.py` covers absent, failed, and successful measurements. |
 
 ## Release
