@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from fake_singbox import FakeSingBox
-from prompt_toolkit.application import create_app_session
+from prompt_toolkit.application import Application, create_app_session
 from prompt_toolkit.input import PipeInput, create_pipe_input
 from prompt_toolkit.layout import BufferControl
 from prompt_toolkit.output import DummyOutput
@@ -185,6 +185,20 @@ async def wait_until(predicate: Callable[[], bool], timeout: float = 10) -> None
             await asyncio.sleep(0.02)
 
 
+def rendered_screen(app: Application[None], *, highlighted: bool = False) -> str:
+    screen = app.renderer.last_rendered_screen
+    if screen is None:
+        return ""
+    return "\n".join(
+        "".join(
+            cell.char
+            for _, cell in sorted(row.items())
+            if not highlighted or "bg:ansiblue" in cell.style.split()
+        )
+        for _, row in sorted(screen.data_buffer.items())
+    )
+
+
 @pytest.mark.parametrize("command", ["stats", "conns", "proxy", "logs"])
 @pytest.mark.parametrize(
     "error_type",
@@ -311,25 +325,47 @@ def test_close_status_uses_original_connection_after_refresh(
     asyncio.run(scenario())
 
 
-def test_close_key_targets_remaining_row_after_page_disappears(
+def test_close_key_targets_highlighted_row_until_repaint(
     client: MagicMock, connection: ConnectionInfo
 ) -> None:
     async def scenario() -> None:
-        connections = [connection] + [
-            connection.model_copy(update={"id": str(index)}) for index in range(20)
+        last_row = connection.model_copy(
+            update={
+                "id": "last-id",
+                "metadata": connection.metadata.model_copy(
+                    update={"host": "last.example"}
+                ),
+            }
+        )
+        first_page = [connection] + [
+            connection.model_copy(update={"id": str(index)}) for index in range(19)
         ]
-        client.get_connections.return_value = ConnectionData(connections=connections)
+        client.get_connections.return_value = ConnectionData(
+            connections=[*first_page, last_row]
+        )
         async with running_manager(ConnectionsManager, client) as (manager, pipe, _):
+            manager.app.min_redraw_interval = 0.01
             pipe.send_text("\x1b[C")
-            await wait_until(lambda: manager.page == 1)
+            await wait_until(
+                lambda: "last.example" in rendered_screen(manager.app, highlighted=True)
+            )
+            manager.app.min_redraw_interval = 10
             client.get_connections.return_value = ConnectionData(
                 connections=[connection]
             )
             await manager.refresh_connections()
-            assert manager.page == 0
+            frame_at_delete = ""
+
+            async def delete(_connection_id: str) -> None:
+                nonlocal frame_at_delete
+                frame_at_delete = rendered_screen(manager.app, highlighted=True)
+
+            client.close_connection.side_effect = delete
             pipe.send_text("\x04")
-            await wait_until(lambda: client.close_connection.await_count == 1)
-            client.close_connection.assert_awaited_once_with(connection.id)
+            await wait_until(lambda: bool(frame_at_delete), timeout=2)
+            assert "last.example" in frame_at_delete
+            assert "original.example" not in frame_at_delete
+            client.close_connection.assert_awaited_once_with(last_row.id)
 
     asyncio.run(scenario())
 

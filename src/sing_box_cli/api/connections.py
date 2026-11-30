@@ -28,6 +28,8 @@ from .monitor import (
 )
 from .widget import create_header_panel, render_rich_to_prompt_toolkit
 
+_HIGHLIGHT_COLOR = "blue"
+
 
 def _display_host(connection: ConnectionInfo) -> str:
     return connection.metadata.host or connection.metadata.destinationIP
@@ -52,9 +54,7 @@ def create_connections_table(
     table.add_column("↓", justify="right", style="magenta")
     table.add_column("Duration", justify="right", style="green")
 
-    sorted_connections = sort_connections(connections)
-
-    for idx, conn in enumerate(sorted_connections[:max_display]):
+    for idx, conn in enumerate(connections[:max_display]):
         metadata = conn.metadata
         host = _display_host(conn)
 
@@ -69,7 +69,7 @@ def create_connections_table(
         chain_str = format_chain(conn.chains)
 
         if idx == highlight_index:
-            style = "on blue"
+            style = f"on {_HIGHLIGHT_COLOR}"
             table.add_row(
                 Text(host, style=style),
                 Text(rule_display, style=style),
@@ -108,6 +108,8 @@ class ConnectionsManager:
         self.status_message = "Loading connections..."
         self.total_upload = 0
         self.total_download = 0
+        self._selection_in_frame: ConnectionInfo | None = None
+        self._displayed_selection: ConnectionInfo | None = None
 
         self.kb = KeyBindings()
         self.setup_keybindings()
@@ -121,6 +123,7 @@ class ConnectionsManager:
             full_screen=True,
             style=self.get_style(),
             refresh_interval=0.5,
+            after_render=self._record_displayed_selection,
         )
 
     def get_style(self) -> Style:
@@ -136,10 +139,10 @@ class ConnectionsManager:
 
         @self.kb.add("c-d")
         def _(event) -> None:  # type: ignore[no-untyped-def]  # noqa: ARG001
-            if self.filtered_connections:
-                index = self.page * self.page_size + self.selected_index
-                connection = self.filtered_connections[index]
-                event.app.create_background_task(self.close_connection(connection))
+            if self._displayed_selection is not None:
+                event.app.create_background_task(
+                    self.close_connection(self._displayed_selection)
+                )
 
         @self.kb.add("c-x", eager=True)
         def _(event) -> None:  # type: ignore[no-untyped-def]  # noqa: ARG001
@@ -289,7 +292,18 @@ class ConnectionsManager:
     def get_status_display(self) -> FormattedText:
         return FormattedText([("class:status-bar", f" Status: {self.status_message}")])
 
+    def _record_displayed_selection(self, app: Application[None]) -> None:
+        render_info = self.connections_window.render_info
+        self._displayed_selection = None
+        if (
+            render_info is not None
+            and self.connections_window in app.layout.visible_windows
+            and render_info.ui_content.cursor_position.y in render_info.displayed_lines
+        ):
+            self._displayed_selection = self._selection_in_frame
+
     def get_connections_display(self) -> FormattedText:
+        self._selection_in_frame = None
         if self.connections and not self.filtered_connections:
             return FormattedText([("", "No connections match your filter.")])
 
@@ -309,7 +323,21 @@ class ConnectionsManager:
             max_display=self.page_size,
         )
 
-        return render_rich_to_prompt_toolkit(panel)
+        fragments = render_rich_to_prompt_toolkit(panel)
+        if not page_connections.connections:
+            return fragments
+
+        line_start = 0
+        for index, (style, text, *_) in enumerate(fragments):
+            if f"bg:ansi{_HIGHLIGHT_COLOR}" in style.split():
+                self._selection_in_frame = page_connections.connections[
+                    self.selected_index
+                ]
+                fragments.insert(line_start, ("[SetCursorPosition]", ""))
+                break
+            if text == "\n":
+                line_start = index + 1
+        return fragments
 
     async def close_connection(self, connection: ConnectionInfo) -> None:
         conn_id = connection.id
