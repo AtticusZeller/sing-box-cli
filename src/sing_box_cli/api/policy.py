@@ -39,19 +39,16 @@ def create_policy_group_table(
     table.add_column("Status", style="yellow", justify="center")
 
     for i, proxy in enumerate(proxies):
-        latency = "Unknown"
-        if delay_cache and proxy in delay_cache:
-            delay = delay_cache[proxy]
-            if delay > 0:
-                latency = f"{delay} ms"
-            else:
-                latency = "Timeout"
-        elif i == group_data.all.index(current):
-            current_proxy_latest_delay = history[0].delay if history else -1
-            if current_proxy_latest_delay > 0:
-                latency = f"{current_proxy_latest_delay} ms"
-            else:
-                latency = "Timeout"
+        delay = delay_cache.get(proxy) if delay_cache is not None else None
+        if delay is None and proxy == current and history:
+            delay = history[0].delay
+
+        if delay is None:
+            latency = "Unknown"
+        elif delay > 0:
+            latency = f"{delay} ms"
+        else:
+            latency = "Timeout"
 
         status = "✓" if proxy == current else ""
 
