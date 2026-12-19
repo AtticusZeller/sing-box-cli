@@ -1,12 +1,16 @@
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import typer
 
-from ..config.config import ConfigHandler, run_args, run_cmd
+from ..config.config import ConfigHandler, check_args, run_args, run_cmd
 
 ERROR_SERVICE_DOES_NOT_EXIST = 1060
+CONFIG_CHECK_TIMEOUT = 15
+STARTUP_GRACE = 1.0
+STARTUP_POLL_INTERVAL = 0.05
 
 
 class ServiceManager:
@@ -54,6 +58,41 @@ class ServiceManager:
 
     def clear_cache(self) -> None:
         self.config.clear_cache()
+
+    def _prepare_service_for_restart(self) -> bool:
+        if self.check_service():
+            self.sync_service()
+            return False
+        self.create_service()
+        return True
+
+    def _prepare_config_restart(self) -> None:
+        if self._prepare_service_for_restart():
+            print("⌛ Service created successfully.")
+
+    def _update_restart_config(self, update: bool) -> None:
+        if update and not self.config.update_config():
+            print("❌ Failed to update configuration.")
+            raise typer.Exit(1)
+
+    def restart_service(
+        self, *, update: bool, clear_cache: bool, purge_data: bool
+    ) -> None:
+        self._prepare_service_for_restart()
+        self._update_restart_config(update)
+        if self.restarts_in_place and not (clear_cache or purge_data):
+            self.restart()
+        else:
+            self.stop()
+            if purge_data:
+                self.purge_data()
+            elif clear_cache:
+                self.clear_cache()
+            self.start()
+
+    def restart_after_config_update(self) -> None:
+        self._prepare_config_restart()
+        self.restart()
 
     def purge_data(self) -> None:
         raise NotImplementedError()
@@ -209,20 +248,54 @@ WantedBy=multi-user.target
     def check_service(self) -> bool:
         return self.service_file.exists()
 
-    def _bring_up(self, action: str) -> None:
+    def _validate_config(self) -> None:
+        try:
+            result = subprocess.run(
+                check_args(self.config),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=CONFIG_CHECK_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            typer.echo(
+                f"❌ sing-box check timed out after {CONFIG_CHECK_TIMEOUT}s.", err=True
+            )
+            raise typer.Exit(1) from None
+        except OSError as e:
+            typer.echo(f"❌ Could not run sing-box check: {e}", err=True)
+            raise typer.Exit(1) from None
+        if result.returncode:
+            typer.echo("❌ sing-box configuration check failed.", err=True)
+            if details := (result.stderr or result.stdout or "").strip():
+                typer.echo(details, err=True)
+            raise typer.Exit(1)
+
+    def _bring_up(
+        self, action: str, *, before_start: Callable[[], None] | None = None
+    ) -> None:
+        self._validate_config()
+        if before_start is not None:
+            before_start()
         if subprocess.run(["systemctl", action, self.service_name]).returncode != 0:
             print(f"❌ Failed to {action} service.")
             raise typer.Exit(1)
-        time.sleep(1)
-        active = subprocess.run(
-            ["systemctl", "is-active", "--quiet", self.service_name]
-        )
-        if active.returncode != 0:
-            print(
-                "❌ Service exited right after starting, "
-                f"see: journalctl -u {self.service_name} -e"
+
+        deadline = time.monotonic() + STARTUP_GRACE
+        while True:
+            active = subprocess.run(
+                ["systemctl", "is-active", "--quiet", self.service_name]
             )
-            raise typer.Exit(1)
+            if active.returncode != 0:
+                print(
+                    "❌ Service exited right after starting, "
+                    f"see: journalctl -u {self.service_name} -e"
+                )
+                raise typer.Exit(1)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(STARTUP_POLL_INTERVAL, remaining))
 
     def start(self) -> None:
         self._bring_up("start")
@@ -232,6 +305,25 @@ WantedBy=multi-user.target
 
     def restart(self) -> None:
         self._bring_up("restart")
+
+    def enable_service(self) -> None:
+        self._bring_up("start", before_start=self.create_service)
+
+    def restart_service(
+        self, *, update: bool, clear_cache: bool, purge_data: bool
+    ) -> None:
+        self._update_restart_config(update)
+
+        def prepare_stop_start() -> None:
+            self._prepare_service_for_restart()
+            self.stop()
+            if clear_cache:
+                self.clear_cache()
+
+        self._bring_up("start", before_start=prepare_stop_start)
+
+    def restart_after_config_update(self) -> None:
+        self._bring_up("restart", before_start=self._prepare_config_restart)
 
     def status(self) -> str:
         try:

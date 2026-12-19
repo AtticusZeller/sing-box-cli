@@ -391,5 +391,10 @@ def run_args(config: ConfigHandler, *, binary: Path | None = None) -> list[str]:
     ]
 
 
+def check_args(config: ConfigHandler) -> list[str]:
+    binary, _, *args = run_args(config)
+    return [binary, "check", *args]
+
+
 def run_cmd(config: ConfigHandler) -> str:
-    return f"{config.bin_path} run -c {config.config_file} -D {config.config_dir}"
+    return " ".join(run_args(config))

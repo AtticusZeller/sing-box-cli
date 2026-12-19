@@ -96,25 +96,9 @@ def service_restart(
             )
     elif clear_cache:
         ensure_root()
-    if service.check_service():
-        service.sync_service()
-    else:
-        service.create_service()
-    if update:
-        if config.update_config():
-            pass
-        else:
-            print("❌ Failed to update configuration.")
-            raise typer.Exit(1)
-    if service.restarts_in_place and not (clear_cache or purge_data):
-        service.restart()
-    else:
-        service.stop()
-        if purge_data:
-            service.purge_data()
-        elif clear_cache:
-            service.clear_cache()
-        service.start()
+    service.restart_service(
+        update=update, clear_cache=clear_cache, purge_data=purge_data
+    )
     print("🔥 Service restarted.")
     if config.api_base_url:
         print(f"🔌 Default API: {config.api_base_url}")
